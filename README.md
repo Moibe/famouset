@@ -21,3 +21,8 @@ uvicorn main:app --reload --port 8009
 - Las fotos son de Wikimedia Commons. Casi todas sus licencias piden mostrar el autor y la licencia.
 - Lo buscado se guarda en `famouset.db` (30 días; 1 día si no hubo resultado). Se puede borrar sin problema.
 - Docs: http://127.0.0.1:8009/docs
+
+## Deploy
+
+Cada push a `main` despliega al droplet (`.github/workflows/deploy.yml`): pm2 `famouset`, uvicorn en
+`127.0.0.1:8009`. nginx lo publica en `famouset-api.moibe.me` (repo `nx-routes`).
