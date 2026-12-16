@@ -1,18 +1,102 @@
 """
-API de famouset.
+API de famouset: le das el nombre de un famoso y te regresa su foto.
 
 Arranca con:        uvicorn main:app --reload --port 8009
 Docs interactivas:  http://127.0.0.1:8009/docs
 """
 
-from fastapi import FastAPI
+import asyncio
+from contextlib import asynccontextmanager
+from typing import Annotated
 
-app = FastAPI(title="famouset")
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+import cache
+import wikimedia
+from texto import normalizar
+
+load_dotenv()
+
+
+@asynccontextmanager
+async def ciclo_de_vida(app: FastAPI):
+    cache.iniciar()
+    # Wikimedia pide no hacerle peticiones en paralelo: van de una en una.
+    app.state.turno = asyncio.Lock()
+    async with wikimedia.crear_cliente() as cliente:
+        app.state.cliente = cliente
+        yield
+
+
+app = FastAPI(title="famouset", lifespan=ciclo_de_vida)
+
+
+class Foto(BaseModel):
+    nombre: str
+    descripcion: str | None
+    foto_url: str
+    autor: str | None
+    licencia: str | None
+    licencia_url: str | None
+    fuente_url: str
+
+
+Nombre = Annotated[str, Query(min_length=1, max_length=100, description="Nombre del famoso", examples=["Salma Hayek"])]
+
+
+@app.exception_handler(wikimedia.FuenteNoDisponible)
+async def fuente_no_disponible(_: Request, e: wikimedia.FuenteNoDisponible):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Wikimedia no está disponible en este momento, intenta de nuevo en un rato"},
+        headers={"Retry-After": str(e.reintentar_en or 30)},
+    )
+
+
+async def _buscar(nombre: str) -> dict:
+    clave = normalizar(nombre)
+    if not clave:
+        raise HTTPException(422, "Falta el nombre")
+    en_cache, ficha = cache.leer_ficha(clave)
+    if not en_cache:
+        async with app.state.turno:
+            # Otra petición pudo haberlo buscado mientras esta esperaba su turno.
+            en_cache, ficha = cache.leer_ficha(clave)
+            if not en_cache:
+                ficha = await wikimedia.buscar(app.state.cliente, " ".join(nombre.split()))
+                cache.guardar_ficha(clave, ficha)
+    if not ficha:
+        raise HTTPException(404, f"No encontré una foto de «{nombre}»")
+    return ficha
 
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/foto", response_model=Foto)
+async def foto(nombre: Nombre):
+    """Datos de la foto en JSON. Si hay homónimos, regresa al más famoso."""
+    return await _buscar(nombre)
+
+
+@app.get("/foto/imagen", response_class=Response, responses={200: {"content": {"image/*": {}}}})
+async def foto_imagen(nombre: Nombre):
+    """La pura imagen, lista para usarse en un `<img src>`."""
+    url = (await _buscar(nombre))["foto_url"]
+    imagen = cache.leer_imagen(url)
+    if not imagen:
+        async with app.state.turno:
+            imagen = cache.leer_imagen(url)
+            if not imagen:
+                imagen = await wikimedia.descargar(app.state.cliente, url)
+                cache.guardar_imagen(url, *imagen)
+    contenido, tipo = imagen
+    return Response(contenido, media_type=tipo, headers={"Cache-Control": "public, max-age=86400"})
 
 
 if __name__ == "__main__":

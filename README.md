@@ -1,13 +1,23 @@
 # famouset
 
-API (FastAPI), puerto 8009.
+Le das el nombre de un famoso y te regresa su foto. API (FastAPI), puerto 8009.
 
 ```bash
 python -m venv .venv
 .venv/Scripts/activate
 pip install -r requirements.txt
+cp .env.example .env      # y llena WIKIMEDIA_CONTACTO
 uvicorn main:app --reload --port 8009
 ```
 
-- `GET /health` → `{"status": "ok"}`
+| Endpoint | Qué regresa |
+| --- | --- |
+| `GET /foto?nombre=salma hayek` | JSON: nombre, descripción, `foto_url`, autor, licencia y fuente |
+| `GET /foto/imagen?nombre=salma hayek` | La pura imagen, para usarla directo en un `<img src>` |
+| `GET /health` | `{"status": "ok"}` |
+
+- Si hay homónimos, regresa al más famoso (el que tiene artículo en más idiomas de Wikipedia).
+- `404` si no hay nadie con ese nombre y foto; `503` si Wikimedia falla o nos limita.
+- Las fotos son de Wikimedia Commons. Casi todas sus licencias piden mostrar el autor y la licencia.
+- Lo buscado se guarda en `famouset.db` (30 días; 1 día si no hubo resultado). Se puede borrar sin problema.
 - Docs: http://127.0.0.1:8009/docs
