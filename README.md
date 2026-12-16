@@ -20,6 +20,7 @@ uvicorn main:app --reload --port 8009
 - `404` si no hay nadie con ese nombre y foto; `503` si Wikimedia falla o nos limita.
 - Las fotos son de Wikimedia Commons. Casi todas sus licencias piden mostrar el autor y la licencia.
 - Lo buscado se guarda en `famouset.db` (30 días; 1 día si no hubo resultado). Se puede borrar sin problema.
+- CORS: solo `https://famouset.moibe.me` puede leer la API desde el navegador (un `<img src>` funciona en cualquier sitio).
 - Docs: http://127.0.0.1:8009/docs
 
 ## Deploy

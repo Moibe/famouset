@@ -11,6 +11,7 @@ from typing import Annotated
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -32,6 +33,13 @@ async def ciclo_de_vida(app: FastAPI):
 
 
 app = FastAPI(title="famouset", lifespan=ciclo_de_vida)
+
+# El front (famouset) lee la API directo desde el navegador.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://famouset.moibe.me"],
+    allow_methods=["GET"],
+)
 
 
 class Foto(BaseModel):
