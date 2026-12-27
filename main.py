@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 import cache
+import ia
 import wikimedia
 from texto import normalizar
 
@@ -29,6 +30,7 @@ async def ciclo_de_vida(app: FastAPI):
     app.state.turno = asyncio.Lock()
     async with wikimedia.crear_cliente() as cliente:
         app.state.cliente = cliente
+        app.state.ia = ia.crear_cliente()
         yield
 
 
@@ -64,6 +66,18 @@ async def fuente_no_disponible(_: Request, e: wikimedia.FuenteNoDisponible):
     )
 
 
+async def _quien_y_su_foto(nombre: str) -> tuple[dict | None, bool]:
+    """(ficha, es provisional). Si nadie se llama así, la IA dice de quién se trata."""
+    ficha = await wikimedia.buscar(app.state.cliente, nombre)
+    if ficha:
+        return ficha, False
+    try:
+        quien = await ia.quien_es(app.state.ia, nombre)
+    except ia.NoDisponible:
+        return await wikimedia.buscar_parecido(app.state.cliente, nombre), True
+    return await wikimedia.buscar(app.state.cliente, quien) if quien else None, False
+
+
 async def _buscar(nombre: str) -> dict:
     clave = normalizar(nombre)
     if not clave:
@@ -74,8 +88,8 @@ async def _buscar(nombre: str) -> dict:
             # Otra petición pudo haberlo buscado mientras esta esperaba su turno.
             en_cache, ficha = cache.leer_ficha(clave)
             if not en_cache:
-                ficha = await wikimedia.buscar(app.state.cliente, " ".join(nombre.split()))
-                cache.guardar_ficha(clave, ficha)
+                ficha, provisional = await _quien_y_su_foto(" ".join(nombre.split()))
+                cache.guardar_ficha(clave, ficha, provisional)
     if not ficha:
         raise HTTPException(404, f"No encontré una foto de «{nombre}»")
     return ficha

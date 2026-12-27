@@ -8,7 +8,7 @@ Su página está en https://famouset.splashmix.ink (repo [famouset-front](https:
 python -m venv .venv
 .venv/Scripts/activate
 pip install -r requirements.txt
-cp .env.example .env      # y llena WIKIMEDIA_CONTACTO
+cp .env.example .env      # y llena WIKIMEDIA_CONTACTO (ANTHROPIC_API_KEY es opcional)
 uvicorn main:app --reload --port 8009
 ```
 
@@ -19,9 +19,13 @@ uvicorn main:app --reload --port 8009
 | `GET /health` | `{"status": "ok"}` |
 
 - Si hay homónimos, regresa al más famoso (el más visitado en la Wikipedia en español).
-- `404` si no hay nadie con ese nombre y foto; `503` si Wikimedia falla o nos limita.
+- Si nadie se llama así («Anahí de RBD», «Shakria», «el vocalista de Maná»), Claude dice de quién se trata
+  (`ia.py`, modelo Haiku 5.5). Solo da el nombre: la persona y su foto siempre salen de Wikimedia. Pregunta
+  máximo 500 veces al día.
+- Sin `ANTHROPIC_API_KEY`, o si la IA falla, contesta una búsqueda de respaldo que a veces da a otra persona.
+- `404` si no se encontró a nadie con foto; `503` si Wikimedia falla o nos limita.
 - Las fotos son de Wikimedia Commons. Casi todas sus licencias piden mostrar el autor y la licencia.
-- Lo buscado se guarda en `famouset.db` (30 días; 1 día si no hubo resultado). Se puede borrar sin problema.
+- Lo buscado se guarda en `famouset.db` (30 días; 1 día si lo contestó el respaldo). Se puede borrar sin problema.
 - CORS: solo `https://famouset.splashmix.ink` puede leer la API desde el navegador (un `<img src>` funciona en cualquier sitio).
 - Docs: http://127.0.0.1:8009/docs
 

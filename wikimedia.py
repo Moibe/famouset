@@ -14,7 +14,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from texto import normalizar
+from texto import normalizar, sin_aclaracion
 
 log = logging.getLogger("uvicorn.error")
 
@@ -82,7 +82,7 @@ async def _candidatos(cliente: httpx.AsyncClient, nombre: str) -> dict[str, str]
 
 
 async def _candidatos_texto_completo(cliente: httpx.AsyncClient, nombre: str) -> dict[str, str]:
-    """Respaldo: encuentra nombres incompletos o en otro orden ("Hayek Salma")."""
+    """Encuentra nombres incompletos o en otro orden ("Hayek Salma")."""
     palabras = " ".join(re.findall(r"\w+", nombre))  # sin operadores de búsqueda
     if not palabras:
         return {}
@@ -160,7 +160,9 @@ async def _mas_famoso(cliente: httpx.AsyncClient, nombre: str, candidatos: dict[
 
     e, coincidencia = max(personas, key=fama)
     return {
-        "nombre": _en_espanol(e.get("labels", {})) or coincidencia or nombre,
+        # Primero el título de su artículo: el nombre en Wikidata lo cambia cualquiera, y Guillermo
+        # Ochoa aparecía ahí como "El Arrebato".
+        "nombre": sin_aclaracion(articulo(e) or "") or _en_espanol(e.get("labels", {})) or coincidencia or nombre,
         "descripcion": _en_espanol(e.get("descriptions", {})),
         "archivo": _valores(e, "P18")[0],
     }
@@ -200,15 +202,22 @@ async def _foto(cliente: httpx.AsyncClient, archivo: str) -> dict | None:
     }
 
 
-async def buscar(cliente: httpx.AsyncClient, nombre: str) -> dict | None:
-    """Ficha con la foto del famoso, o None si no hay nadie con ese nombre y foto."""
-    persona = await _mas_famoso(cliente, nombre, await _candidatos(cliente, nombre))
-    if not persona:
-        persona = await _mas_famoso(cliente, nombre, await _candidatos_texto_completo(cliente, nombre))
+async def _ficha(cliente: httpx.AsyncClient, nombre: str, candidatos: dict[str, str]) -> dict | None:
+    persona = await _mas_famoso(cliente, nombre, candidatos)
     if not persona:
         return None
     foto = await _foto(cliente, persona.pop("archivo"))
     return {**persona, **foto} if foto else None
+
+
+async def buscar(cliente: httpx.AsyncClient, nombre: str) -> dict | None:
+    """Ficha con la foto del famoso, o None si no hay nadie con ese nombre y foto."""
+    return await _ficha(cliente, nombre, await _candidatos(cliente, nombre))
+
+
+async def buscar_parecido(cliente: httpx.AsyncClient, nombre: str) -> dict | None:
+    """Respaldo para cuando no hay IA. A veces da a otra persona: "El Potrillo" es un pianista uruguayo."""
+    return await _ficha(cliente, nombre, await _candidatos_texto_completo(cliente, nombre))
 
 
 async def descargar(cliente: httpx.AsyncClient, url: str) -> tuple[bytes, str]:
