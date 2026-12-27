@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -83,18 +83,37 @@ async def _quien_y_su_foto(nombre: str) -> tuple[dict | None, bool]:
     return ficha, ficha is None
 
 
-async def _buscar(nombre: str) -> dict:
+async def _revisar(clave: str, nombre: str, ficha: dict) -> None:
+    """Vuelve a buscar algo guardado hace 30 días, ya que se contestó, para que nadie espere.
+
+    Si no sale nadie seguro se queda como está, salvo que hayan borrado su foto de Commons.
+    """
+    if app.state.turno.locked():
+        return  # primero quien está esperando una foto; esta se revisa mañana
+    async with app.state.turno:
+        try:
+            nueva, provisional = await _quien_y_su_foto(nombre)
+            if not provisional or not await wikimedia.sigue_publicada(app.state.cliente, ficha):
+                cache.guardar_ficha(clave, nueva, provisional)
+        except wikimedia.FuenteNoDisponible:
+            pass  # ya quedó en la bitácora; se intenta mañana
+
+
+async def _buscar(nombre: str, despues: BackgroundTasks) -> dict:
     clave = normalizar(nombre)
     if not clave:
         raise HTTPException(422, "Falta el nombre")
+    nombre = " ".join(nombre.split())
     en_cache, ficha = cache.leer_ficha(clave)
     if not en_cache:
         async with app.state.turno:
             # Otra petición pudo haberlo buscado mientras esta esperaba su turno.
             en_cache, ficha = cache.leer_ficha(clave)
             if not en_cache:
-                ficha, provisional = await _quien_y_su_foto(" ".join(nombre.split()))
+                ficha, provisional = await _quien_y_su_foto(nombre)
                 cache.guardar_ficha(clave, ficha, provisional)
+    elif cache.toca_revisar(clave):
+        despues.add_task(_revisar, clave, nombre, ficha)
     if not ficha:
         raise HTTPException(404, f"No encontré una foto de «{nombre}»")
     return ficha
@@ -106,15 +125,15 @@ def health():
 
 
 @app.get("/foto", response_model=Foto)
-async def foto(nombre: Nombre):
+async def foto(nombre: Nombre, despues: BackgroundTasks):
     """Datos de la foto en JSON. Si hay homónimos, regresa al más famoso."""
-    return await _buscar(nombre)
+    return await _buscar(nombre, despues)
 
 
 @app.get("/foto/imagen", response_class=Response, responses={200: {"content": {"image/*": {}}}})
-async def foto_imagen(nombre: Nombre):
+async def foto_imagen(nombre: Nombre, despues: BackgroundTasks):
     """La pura imagen, lista para usarse en un `<img src>`."""
-    url = (await _buscar(nombre))["foto_url"]
+    url = (await _buscar(nombre, despues))["foto_url"]
     imagen = cache.leer_imagen(url)
     if not imagen:
         async with app.state.turno:

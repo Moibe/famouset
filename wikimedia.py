@@ -11,7 +11,7 @@ import html
 import logging
 import os
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -214,6 +214,11 @@ async def _foto(cliente: httpx.AsyncClient, archivo: str) -> dict | None:
         "licencia_url": dato("LicenseUrl"),
         "fuente_url": info["descriptionurl"],
     }
+
+
+async def sigue_publicada(cliente: httpx.AsyncClient, ficha: dict) -> bool:
+    """Commons a veces borra fotos, casi siempre por derechos de autor."""
+    return bool(await _foto(cliente, unquote(ficha["fuente_url"].partition("File:")[2])))
 
 
 async def _ficha(

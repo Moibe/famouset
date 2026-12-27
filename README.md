@@ -26,7 +26,9 @@ uvicorn main:app --reload --port 8009
 - Sin `ANTHROPIC_API_KEY`, o si la IA falla, contesta una búsqueda de respaldo que a veces da a otra persona.
 - `404` si no se encontró a nadie con foto; `503` si Wikimedia falla o nos limita.
 - Las fotos son de Wikimedia Commons. Casi todas sus licencias piden mostrar el autor y la licencia.
-- Lo buscado se guarda en `famouset.db` (30 días; 1 día si no se encontró a nadie o lo contestó el respaldo). Se puede borrar sin problema.
+- Lo encontrado se guarda para siempre en `famouset.db` y sale al instante. Si ya tiene 30 días, primero se contesta y
+  luego se vuelve a buscar, por si cambió la persona o su foto. Lo que no se encontró, o lo contestó el respaldo, solo
+  se guarda 1 día. El archivo se puede borrar sin problema.
 - CORS: solo `https://famouset.splashmix.ink` puede leer la API desde el navegador (un `<img src>` funciona en cualquier sitio).
 - Docs: http://127.0.0.1:8009/docs
 
