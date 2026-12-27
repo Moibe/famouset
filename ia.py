@@ -7,6 +7,7 @@ recibe también lo que la Wikipedia encuentra con ese texto; sin eso «El Prínc
 Sin ANTHROPIC_API_KEY en .env está apagada, y famouset funciona sin ella.
 """
 
+import asyncio
 import logging
 import os
 
@@ -20,6 +21,9 @@ log = logging.getLogger("uvicorn.error")
 
 MODELO = "claude-haiku-5-5"
 MAXIMO_AL_DIA = 500  # Cada consulta cuesta y la API es pública.
+# Segundos, con todo y reintento. En los textos difíciles se queda pensando hasta 7. La página espera 15 y
+# además falta lo de Wikimedia.
+ESPERA = 9
 
 INSTRUCCIONES = """\
 Alguien, casi siempre en México, escribió un texto en un buscador de fotos de famosos y no salió nadie \
@@ -53,8 +57,7 @@ def crear_cliente() -> anthropic.AsyncAnthropic | None:
     if not llave:
         log.warning("Falta ANTHROPIC_API_KEY en .env: la IA está apagada")
         return None
-    # La página espera 15 segundos en total; dos intentos de 5 dejan tiempo para Wikimedia.
-    return anthropic.AsyncAnthropic(api_key=llave, timeout=5, max_retries=1)
+    return anthropic.AsyncAnthropic(api_key=llave, max_retries=1)
 
 
 async def quien_es(cliente: anthropic.AsyncAnthropic | None, texto: str, pistas: str) -> str | None:
@@ -65,20 +68,21 @@ async def quien_es(cliente: anthropic.AsyncAnthropic | None, texto: str, pistas:
         log.warning("La IA ya llegó a su tope de hoy (%s consultas)", MAXIMO_AL_DIA)
         raise NoDisponible()
     try:
-        r = await cliente.messages.parse(
-            model=MODELO,
-            max_tokens=2048,  # incluye lo que piensa antes de contestar
-            output_config={"effort": "medium"},
-            system=INSTRUCCIONES,
-            messages=[
-                {
-                    "role": "user",
-                    "content": f"<texto>{texto}</texto>\n<wikipedia>\n{pistas or 'Sin resultados'}\n</wikipedia>",
-                }
-            ],
-            output_format=Respuesta,
-        )
-    except (anthropic.APIError, ValidationError) as e:
+        async with asyncio.timeout(ESPERA):
+            r = await cliente.messages.parse(
+                model=MODELO,
+                max_tokens=2048,  # incluye lo que piensa antes de contestar
+                output_config={"effort": "medium"},
+                system=INSTRUCCIONES,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": f"<texto>{texto}</texto>\n<wikipedia>\n{pistas or 'Sin resultados'}\n</wikipedia>",
+                    }
+                ],
+                output_format=Respuesta,
+            )
+    except (anthropic.APIError, ValidationError, TimeoutError) as e:
         log.error("La IA falló: %s: %s", type(e).__name__, e)
         raise NoDisponible() from e
     if r.stop_reason == "refusal":
