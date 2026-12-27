@@ -16,7 +16,7 @@ uvicorn main:app --reload --port 8009
 | `GET /foto/imagen?nombre=salma hayek` | La pura imagen, para usarla directo en un `<img src>` |
 | `GET /health` | `{"status": "ok"}` |
 
-- Si hay homónimos, regresa al más famoso (el que tiene artículo en más idiomas de Wikipedia).
+- Si hay homónimos, regresa al más famoso (el más visitado en la Wikipedia en español).
 - `404` si no hay nadie con ese nombre y foto; `503` si Wikimedia falla o nos limita.
 - Las fotos son de Wikimedia Commons. Casi todas sus licencias piden mostrar el autor y la licencia.
 - Lo buscado se guarda en `famouset.db` (30 días; 1 día si no hubo resultado). Se puede borrar sin problema.

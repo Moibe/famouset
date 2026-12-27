@@ -2,7 +2,7 @@
 Busca la foto de un famoso en Wikidata y Wikimedia Commons.
 
 1. Wikidata: candidatos con ese nombre, solo personas y solo con foto.
-2. Se elige al más famoso: el que tiene artículo en más idiomas de Wikipedia.
+2. Se elige al más famoso: el más visitado en la Wikipedia en español.
 3. Commons: URL de la foto, autor y licencia.
 """
 
@@ -20,14 +20,17 @@ log = logging.getLogger("uvicorn.error")
 
 WIKIDATA = "https://www.wikidata.org/w/api.php"
 COMMONS = "https://commons.wikimedia.org/w/api.php"
+WIKIPEDIA = "https://es.wikipedia.org/w/api.php"
 
 HUMANO = "Q5"
 ANCHO = 960  # Commons solo genera miniaturas en anchos fijos; este es uno de ellos.
 IDIOMAS = ["es", "mul", "en"]  # "mul": nombre válido en todos los idiomas (p. ej. Luis Miguel).
 
-# "Selena" es Selena Quintanilla, aunque Selena Gomez tenga más artículos: el nombre
-# exacto pesa más, sin dejar que un desconocido homónimo le gane a alguien muy famoso.
-PESO_NOMBRE_EXACTO = 3
+# El nombre exacto pesa más que un apodo exacto, y el apodo más que un parecido: "El Santo" es el
+# luchador, aunque también le digan así a Iker Casillas, que es más visitado. Con más peso, "Luismi"
+# dejaría de ser Luis Miguel por un futbolista casi desconocido que se llama así.
+PESO_NOMBRE = 10
+PESO_APODO = 3
 
 
 class FuenteNoDisponible(Exception):
@@ -109,6 +112,19 @@ def _en_espanol(textos: dict) -> str | None:
     return next((textos[i]["value"] for i in IDIOMAS if i in textos), None)
 
 
+async def _visitas(cliente: httpx.AsyncClient, titulos: list[str]) -> dict[str, int]:
+    """Visitas de los últimos 60 días a esos artículos de la Wikipedia en español."""
+    visitas = {}
+    sigue = {} if titulos else None
+    while sigue is not None:  # la API los contesta en partes
+        d = await _api(cliente, WIKIPEDIA, action="query", prop="pageviews", titles="|".join(titulos), **sigue)
+        for p in d["query"]["pages"]:
+            if p.get("pageviews"):
+                visitas[p["title"]] = sum(v or 0 for v in p["pageviews"].values())
+        sigue = d.get("continue")
+    return visitas
+
+
 async def _mas_famoso(cliente: httpx.AsyncClient, nombre: str, candidatos: dict[str, str]) -> dict | None:
     if not candidatos:
         return None
@@ -120,24 +136,34 @@ async def _mas_famoso(cliente: httpx.AsyncClient, nombre: str, candidatos: dict[
         props="claims|labels|descriptions|sitelinks",
         languages="|".join(IDIOMAS),
     )
+    personas = [
+        (d["entities"][id_], coincidencia)
+        for id_, coincidencia in candidatos.items()
+        if _valores(d["entities"].get(id_, {}), "P18")
+        and any(v.get("id") == HUMANO for v in _valores(d["entities"][id_], "P31"))
+    ]
+    if not personas:
+        return None
+    articulo = lambda e: e.get("sitelinks", {}).get("eswiki", {}).get("title")
+    visitas = await _visitas(cliente, [articulo(e) for e, _ in personas if articulo(e)])
     buscado = normalizar(nombre)
-    mejor, mejor_puntaje = None, -1
-    for id_, coincidencia in candidatos.items():
-        e = d["entities"].get(id_, {})
-        fotos = _valores(e, "P18")
-        if not fotos or not any(v.get("id") == HUMANO for v in _valores(e, "P31")):
-            continue
-        puntaje = len(e.get("sitelinks", {}))
-        if normalizar(coincidencia) == buscado:
-            puntaje *= PESO_NOMBRE_EXACTO
-        if puntaje > mejor_puntaje:
-            mejor_puntaje = puntaje
-            mejor = {
-                "nombre": _en_espanol(e.get("labels", {})) or coincidencia or nombre,
-                "descripcion": _en_espanol(e.get("descriptions", {})),
-                "archivo": fotos[0],
-            }
-    return mejor
+
+    def fama(persona: tuple[dict, str]) -> tuple[int, int]:
+        e, coincidencia = persona
+        peso = 1
+        if any(normalizar(x["value"]) == buscado for x in e.get("labels", {}).values()):
+            peso = PESO_NOMBRE
+        elif normalizar(coincidencia) == buscado:
+            peso = PESO_APODO
+        # Sin artículo en español deciden los idiomas en los que sí tiene.
+        return visitas.get(articulo(e), 0) * peso, len(e.get("sitelinks", {})) * peso
+
+    e, coincidencia = max(personas, key=fama)
+    return {
+        "nombre": _en_espanol(e.get("labels", {})) or coincidencia or nombre,
+        "descripcion": _en_espanol(e.get("descriptions", {})),
+        "archivo": _valores(e, "P18")[0],
+    }
 
 
 def _texto_plano(valor: str | None) -> str | None:

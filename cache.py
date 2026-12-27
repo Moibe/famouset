@@ -16,6 +16,9 @@ DIA = 24 * 60 * 60
 VIGENCIA = 30 * DIA
 VIGENCIA_SIN_RESULTADO = DIA
 
+# Súbelo cuando cambie la forma de elegir a la persona: así se vuelve a buscar lo guardado con la anterior.
+REGLAS = 2
+
 
 def _conectar() -> sqlite3.Connection:
     return sqlite3.connect(RUTA)
@@ -27,6 +30,9 @@ def iniciar() -> None:
         con.execute(
             "CREATE TABLE IF NOT EXISTS imagenes (url TEXT PRIMARY KEY, contenido BLOB NOT NULL, tipo TEXT NOT NULL)"
         )
+        if con.execute("PRAGMA user_version").fetchone()[0] != REGLAS:
+            con.execute("DELETE FROM fichas")
+            con.execute(f"PRAGMA user_version = {REGLAS}")
 
 
 def leer_ficha(nombre: str) -> tuple[bool, dict | None]:
