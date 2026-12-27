@@ -2,6 +2,8 @@
 
 Le das el nombre de un famoso y te regresa su foto. API (FastAPI), puerto 8009.
 
+Su página está en https://famouset.moibe.me (repo [famouset-front](https://github.com/Moibe/famouset-front)).
+
 ```bash
 python -m venv .venv
 .venv/Scripts/activate

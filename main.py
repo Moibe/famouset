@@ -34,7 +34,7 @@ async def ciclo_de_vida(app: FastAPI):
 
 app = FastAPI(title="famouset", lifespan=ciclo_de_vida)
 
-# El front (famouset) lee la API directo desde el navegador.
+# Desde el navegador solo la puede leer famouset.moibe.me. (Hoy esa página pregunta desde su servidor.)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://famouset.moibe.me"],
