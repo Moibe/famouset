@@ -20,12 +20,13 @@ uvicorn main:app --reload --port 8009
 
 - Si hay homónimos, regresa al más famoso (el más visitado en la Wikipedia en español).
 - Si nadie se llama así («Anahí de RBD», «Shakria», «el vocalista de Maná»), Claude dice de quién se trata
-  (`ia.py`, modelo Haiku 5.5). Solo da el nombre: la persona y su foto siempre salen de Wikimedia. Pregunta
+  (`ia.py`, modelo Haiku 5.5) con ayuda de lo que la Wikipedia encuentra con ese texto. Solo da el nombre: la
+  persona y su foto siempre salen de Wikimedia. Cuesta unos 15 centavos de dólar por cada mil preguntas y pregunta
   máximo 500 veces al día.
 - Sin `ANTHROPIC_API_KEY`, o si la IA falla, contesta una búsqueda de respaldo que a veces da a otra persona.
 - `404` si no se encontró a nadie con foto; `503` si Wikimedia falla o nos limita.
 - Las fotos son de Wikimedia Commons. Casi todas sus licencias piden mostrar el autor y la licencia.
-- Lo buscado se guarda en `famouset.db` (30 días; 1 día si lo contestó el respaldo). Se puede borrar sin problema.
+- Lo buscado se guarda en `famouset.db` (30 días; 1 día si no se encontró a nadie o lo contestó el respaldo). Se puede borrar sin problema.
 - CORS: solo `https://famouset.splashmix.ink` puede leer la API desde el navegador (un `<img src>` funciona en cualquier sitio).
 - Docs: http://127.0.0.1:8009/docs
 

@@ -67,15 +67,20 @@ async def fuente_no_disponible(_: Request, e: wikimedia.FuenteNoDisponible):
 
 
 async def _quien_y_su_foto(nombre: str) -> tuple[dict | None, bool]:
-    """(ficha, es provisional). Si nadie se llama así, la IA dice de quién se trata."""
-    ficha = await wikimedia.buscar(app.state.cliente, nombre)
+    """(ficha, es provisional). Si nadie se llama así, la IA dice de quién se trata.
+
+    Lo provisional se vuelve a buscar al día siguiente: lo que contestó el respaldo y lo que no se encontró.
+    """
+    cliente = app.state.cliente
+    ficha = await wikimedia.buscar(cliente, nombre)
     if ficha:
         return ficha, False
     try:
-        quien = await ia.quien_es(app.state.ia, nombre)
+        quien = await ia.quien_es(app.state.ia, nombre, await wikimedia.pistas(cliente, nombre))
     except ia.NoDisponible:
-        return await wikimedia.buscar_parecido(app.state.cliente, nombre), True
-    return await wikimedia.buscar(app.state.cliente, quien) if quien else None, False
+        return await wikimedia.buscar_parecido(cliente, nombre), True
+    ficha = await wikimedia.buscar(cliente, quien, exacto=True) if quien else None
+    return ficha, ficha is None
 
 
 async def _buscar(nombre: str) -> dict:

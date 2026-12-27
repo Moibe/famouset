@@ -6,6 +6,7 @@ Busca la foto de un famoso en Wikidata y Wikimedia Commons.
 3. Commons: URL de la foto, autor y licencia.
 """
 
+import asyncio
 import html
 import logging
 import os
@@ -65,12 +66,14 @@ async def _get(cliente: httpx.AsyncClient, url: str, params: dict | None = None)
 
 
 async def _api(cliente: httpx.AsyncClient, url: str, **params) -> dict:
-    r = await _get(cliente, url, {**params, "format": "json", "formatversion": 2})
-    datos = r.json()
-    if "error" in datos:  # la API reporta sus errores con un 200
+    for ultimo in (False, True):
+        datos = (await _get(cliente, url, {**params, "format": "json", "formatversion": 2})).json()
+        if "error" not in datos:  # la API reporta sus errores con un 200
+            return datos
         log.error("Error de la API de Wikimedia: %s", datos["error"])
-        raise FuenteNoDisponible()
-    return datos
+        if ultimo or datos["error"].get("code") != "cirrussearch-too-busy-error":
+            raise FuenteNoDisponible()
+        await asyncio.sleep(1)  # su buscador se satura por ratos y suele contestar al segundo intento
 
 
 async def _candidatos(cliente: httpx.AsyncClient, nombre: str) -> dict[str, str]:
@@ -81,9 +84,14 @@ async def _candidatos(cliente: httpx.AsyncClient, nombre: str) -> dict[str, str]
     return {x["id"]: x.get("match", {}).get("text", "") for x in d["search"]}
 
 
+def _palabras(texto: str) -> str:
+    """Sin los signos que el buscador toma como operadores."""
+    return " ".join(re.findall(r"\w+", texto))
+
+
 async def _candidatos_texto_completo(cliente: httpx.AsyncClient, nombre: str) -> dict[str, str]:
     """Encuentra nombres incompletos o en otro orden ("Hayek Salma")."""
-    palabras = " ".join(re.findall(r"\w+", nombre))  # sin operadores de búsqueda
+    palabras = _palabras(nombre)
     if not palabras:
         return {}
     d = await _api(
@@ -125,7 +133,9 @@ async def _visitas(cliente: httpx.AsyncClient, titulos: list[str]) -> dict[str, 
     return visitas
 
 
-async def _mas_famoso(cliente: httpx.AsyncClient, nombre: str, candidatos: dict[str, str]) -> dict | None:
+async def _mas_famoso(
+    cliente: httpx.AsyncClient, nombre: str, candidatos: dict[str, str], exacto: bool = False
+) -> dict | None:
     if not candidatos:
         return None
     d = await _api(
@@ -142,21 +152,25 @@ async def _mas_famoso(cliente: httpx.AsyncClient, nombre: str, candidatos: dict[
         if _valores(d["entities"].get(id_, {}), "P18")
         and any(v.get("id") == HUMANO for v in _valores(d["entities"][id_], "P31"))
     ]
+    buscado = normalizar(nombre)
+
+    def peso(persona: tuple[dict, str]) -> int:
+        e, coincidencia = persona
+        if any(normalizar(x["value"]) == buscado for x in e.get("labels", {}).values()):
+            return PESO_NOMBRE
+        return PESO_APODO if normalizar(coincidencia) == buscado else 1
+
+    if exacto:
+        personas = [p for p in personas if peso(p) > 1]
     if not personas:
         return None
     articulo = lambda e: e.get("sitelinks", {}).get("eswiki", {}).get("title")
     visitas = await _visitas(cliente, [articulo(e) for e, _ in personas if articulo(e)])
-    buscado = normalizar(nombre)
 
     def fama(persona: tuple[dict, str]) -> tuple[int, int]:
-        e, coincidencia = persona
-        peso = 1
-        if any(normalizar(x["value"]) == buscado for x in e.get("labels", {}).values()):
-            peso = PESO_NOMBRE
-        elif normalizar(coincidencia) == buscado:
-            peso = PESO_APODO
+        e, _ = persona
         # Sin artículo en español deciden los idiomas en los que sí tiene.
-        return visitas.get(articulo(e), 0) * peso, len(e.get("sitelinks", {})) * peso
+        return visitas.get(articulo(e), 0) * peso(persona), len(e.get("sitelinks", {})) * peso(persona)
 
     e, coincidencia = max(personas, key=fama)
     return {
@@ -202,17 +216,47 @@ async def _foto(cliente: httpx.AsyncClient, archivo: str) -> dict | None:
     }
 
 
-async def _ficha(cliente: httpx.AsyncClient, nombre: str, candidatos: dict[str, str]) -> dict | None:
-    persona = await _mas_famoso(cliente, nombre, candidatos)
+async def _ficha(
+    cliente: httpx.AsyncClient, nombre: str, candidatos: dict[str, str], exacto: bool = False
+) -> dict | None:
+    persona = await _mas_famoso(cliente, nombre, candidatos, exacto)
     if not persona:
         return None
     foto = await _foto(cliente, persona.pop("archivo"))
     return {**persona, **foto} if foto else None
 
 
-async def buscar(cliente: httpx.AsyncClient, nombre: str) -> dict | None:
-    """Ficha con la foto del famoso, o None si no hay nadie con ese nombre y foto."""
-    return await _ficha(cliente, nombre, await _candidatos(cliente, nombre))
+async def buscar(cliente: httpx.AsyncClient, nombre: str, exacto: bool = False) -> dict | None:
+    """Ficha con la foto del famoso, o None si no hay nadie con ese nombre y foto.
+
+    Con `exacto` no completa el nombre: que "Luis Rey" no sea "Luis Reyna".
+    """
+    return await _ficha(cliente, nombre, await _candidatos(cliente, nombre), exacto)
+
+
+async def pistas(cliente: httpx.AsyncClient, texto: str) -> str:
+    """Lo primero que la Wikipedia encuentra con ese texto, para ayudarle a la IA. Vacío si no hay nada o si falla."""
+    palabras = _palabras(texto)
+    if not palabras:
+        return ""
+    try:
+        d = await _api(
+            cliente,
+            WIKIPEDIA,
+            action="query",
+            list="search",
+            srsearch=palabras,
+            srlimit=5,
+            srprop="snippet|redirecttitle",
+        )
+    except FuenteNoDisponible:
+        return ""
+    return "\n".join(
+        f"- {x['title']}"
+        + (f" (también: {x['redirecttitle']})" if x.get("redirecttitle") else "")
+        + f": {_texto_plano(x['snippet']) or ''}"
+        for x in d["query"]["search"]
+    )
 
 
 async def buscar_parecido(cliente: httpx.AsyncClient, nombre: str) -> dict | None:

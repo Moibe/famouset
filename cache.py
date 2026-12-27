@@ -17,7 +17,7 @@ VIGENCIA = 30 * DIA
 VIGENCIA_PROVISIONAL = DIA
 
 # Súbelo cuando cambie la forma de elegir a la persona: así se vuelve a buscar lo guardado con la anterior.
-REGLAS = 3
+REGLAS = 4
 
 
 def _conectar() -> sqlite3.Connection:
