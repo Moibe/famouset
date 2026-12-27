@@ -1,6 +1,6 @@
 """
-Le pregunta a Claude de quién se trata cuando nadie se llama como lo que se buscó:
-«Anahí de RBD», «Shakria», «el vocalista de Maná».
+Le pregunta a Claude de quién se trata cuando nadie se llama como lo que se buscó, o cuando es un
+personaje: «Anahí de RBD», «Shakria», «el vocalista de Maná», «Luke Skywalker».
 
 Solo da un nombre: la persona y su foto siguen saliendo de Wikimedia. Para acertar con los apodos
 recibe también lo que la Wikipedia encuentra con ese texto; sin eso «El Príncipe de la Canción» era Juan Gabriel.
@@ -27,14 +27,17 @@ ESPERA = 9
 
 INSTRUCCIONES = """\
 Alguien, casi siempre en México, escribió un texto en un buscador de fotos de famosos y no salió nadie \
-con ese nombre. Puede traer errores de dedo, un apodo o una descripción, como «el vocalista de…» o \
-«la esposa de…». Di de qué persona famosa se trata.
+con ese nombre. Puede traer errores de dedo, un apodo, un personaje o una descripción, como «el vocalista \
+de…» o «la esposa de…». Di de qué persona famosa se trata.
 
 - Da a la persona más famosa a la que le quede: quien busca casi siempre piensa en alguien muy conocido.
-- Un apodo cuenta aunque también nombre otra cosa, como un periódico o una telenovela: da a la persona.
+- Un apodo cuenta aunque también nombre otra cosa, como un periódico, una película o una telenovela: da a la persona \
+a la que le dicen así.
 - Si menciona una película, una serie o una canción, da a quien la protagoniza o la canta.
-- Contesta null si no hay detrás una persona real y famosa: solo un personaje, un grupo, una marca, algo sin sentido \
-o alguien que no reconoces.
+- Si es un personaje de ficción, también de un libro o animado, da a la persona real más famosa por interpretarlo o \
+por darle la voz, nunca al personaje.
+- Contesta null si no hay detrás una persona real y famosa: solo un grupo, una marca, algo sin sentido o alguien \
+que no reconoces.
 - Contesta null también si la describe un insulto, una burla o una opinión y no un hecho, aunque la Wikipedia \
 mencione a alguien.
 - Junto con el texto van los primeros resultados de la Wikipedia. Sirven para los apodos, pero muchas veces no \
@@ -47,8 +50,11 @@ class NoDisponible(Exception):
 
 
 class Respuesta(BaseModel):
+    # Va primero y no se usa: obliga a separar al personaje de quien lo interpreta. Sin él contestaba "Homer Simpson".
+    es_personaje: bool = Field(description="Si lo que se buscó es un personaje de ficción")
     nombre: str | None = Field(
-        description="Nombre de la persona, como se titula su artículo en la Wikipedia en español; null si no se sabe"
+        description="Nombre de la persona real (con un personaje, quien lo interpreta o le da la voz), como se titula "
+        "su artículo en la Wikipedia en español; null si no se sabe"
     )
 
 

@@ -67,7 +67,7 @@ async def fuente_no_disponible(_: Request, e: wikimedia.FuenteNoDisponible):
 
 
 async def _quien_y_su_foto(nombre: str) -> tuple[dict | None, bool]:
-    """(ficha, es provisional). Si nadie se llama así, la IA dice de quién se trata.
+    """(ficha, es provisional). Si nadie se llama así, o es más famoso un personaje, la IA dice de quién se trata.
 
     Lo provisional se vuelve a buscar al día siguiente: lo que contestó el respaldo y lo que no se encontró.
     """
@@ -79,7 +79,8 @@ async def _quien_y_su_foto(nombre: str) -> tuple[dict | None, bool]:
         quien = await ia.quien_es(app.state.ia, nombre, await wikimedia.pistas(cliente, nombre))
     except ia.NoDisponible:
         return await wikimedia.buscar_parecido(cliente, nombre), True
-    ficha = await wikimedia.buscar(cliente, quien, exacto=True) if quien else None
+    # Si la IA no reconoce a nadie, queda quien de verdad se llame así aunque no sea lo más famoso.
+    ficha = await wikimedia.buscar(cliente, quien or nombre, exacto=True)
     return ficha, ficha is None
 
 

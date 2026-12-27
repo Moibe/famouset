@@ -23,6 +23,8 @@ uvicorn main:app --reload --port 8009
   (`ia.py`, modelo Haiku 5.5) con ayuda de lo que la Wikipedia encuentra con ese texto. Solo da el nombre: la
   persona y su foto siempre salen de Wikimedia. Cuesta unos 15 centavos de dólar por cada mil preguntas y pregunta
   máximo 500 veces al día.
+- Con un personaje («Luke Skywalker», «Shrek») sale la foto de quien lo interpreta o le da la voz; también lo dice
+  Claude. Si una persona real se llama igual, gana lo más famoso: «James Bond» es el agente, no el ornitólogo.
 - Sin `ANTHROPIC_API_KEY`, o si la IA falla, contesta una búsqueda de respaldo que a veces da a otra persona.
 - `404` si no se encontró a nadie con foto; `503` si Wikimedia falla o nos limita.
 - Las fotos son de Wikimedia Commons. Casi todas sus licencias piden mostrar el autor y la licencia.

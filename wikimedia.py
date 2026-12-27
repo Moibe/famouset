@@ -1,8 +1,9 @@
 """
 Busca la foto de un famoso en Wikidata y Wikimedia Commons.
 
-1. Wikidata: candidatos con ese nombre, solo personas y solo con foto.
-2. Se elige al más famoso: el más visitado en la Wikipedia en español.
+1. Wikidata: candidatos con ese nombre. De las personas, solo las que tienen foto.
+2. Se elige al más famoso: el más visitado en la Wikipedia en español. Si gana algo que no es una persona
+   (un personaje, una película), aquí no sale nadie y le toca a la IA decir de quién se trata.
 3. Commons: URL de la foto, autor y licencia.
 """
 
@@ -116,6 +117,10 @@ def _valores(entidad: dict, propiedad: str) -> list:
     return [s["mainsnak"]["datavalue"]["value"] for s in declaraciones]
 
 
+def _es_persona(e: dict) -> bool:
+    return any(v.get("id") == HUMANO for v in _valores(e, "P31"))
+
+
 def _en_espanol(textos: dict) -> str | None:
     return next((textos[i]["value"] for i in IDIOMAS if i in textos), None)
 
@@ -146,33 +151,33 @@ async def _mas_famoso(
         props="claims|labels|descriptions|sitelinks",
         languages="|".join(IDIOMAS),
     )
-    personas = [
-        (d["entities"][id_], coincidencia)
-        for id_, coincidencia in candidatos.items()
-        if _valores(d["entities"].get(id_, {}), "P18")
-        and any(v.get("id") == HUMANO for v in _valores(d["entities"][id_], "P31"))
-    ]
+    entidades = [(d["entities"].get(id_, {}), coincidencia) for id_, coincidencia in candidatos.items()]
+    personas = [(e, c) for e, c in entidades if _es_persona(e) and _valores(e, "P18")]
+    lo_demas = [(e, c) for e, c in entidades if not _es_persona(e)]
     buscado = normalizar(nombre)
 
-    def peso(persona: tuple[dict, str]) -> int:
-        e, coincidencia = persona
+    def peso(candidato: tuple[dict, str]) -> int:
+        e, coincidencia = candidato
         if any(normalizar(x["value"]) == buscado for x in e.get("labels", {}).values()):
             return PESO_NOMBRE
         return PESO_APODO if normalizar(coincidencia) == buscado else 1
 
     if exacto:
-        personas = [p for p in personas if peso(p) > 1]
+        personas, lo_demas = [p for p in personas if peso(p) > 1], []
     if not personas:
         return None
+    compiten = personas + lo_demas
     articulo = lambda e: e.get("sitelinks", {}).get("eswiki", {}).get("title")
-    visitas = await _visitas(cliente, [articulo(e) for e, _ in personas if articulo(e)])
+    visitas = await _visitas(cliente, [articulo(e) for e, _ in compiten if articulo(e)])
 
-    def fama(persona: tuple[dict, str]) -> tuple[int, int]:
-        e, _ = persona
+    def fama(candidato: tuple[dict, str]) -> tuple[int, int]:
+        e, _ = candidato
         # Sin artículo en español deciden los idiomas en los que sí tiene.
-        return visitas.get(articulo(e), 0) * peso(persona), len(e.get("sitelinks", {})) * peso(persona)
+        return visitas.get(articulo(e), 0) * peso(candidato), len(e.get("sitelinks", {})) * peso(candidato)
 
-    e, coincidencia = max(personas, key=fama)
+    e, coincidencia = max(compiten, key=fama)
+    if not _es_persona(e):
+        return None  # "James Bond" es antes el personaje que el ornitólogo
     return {
         # Primero el título de su artículo: el nombre en Wikidata lo cambia cualquiera, y Guillermo
         # Ochoa aparecía ahí como "El Arrebato".
@@ -232,11 +237,15 @@ async def _ficha(
 
 
 async def buscar(cliente: httpx.AsyncClient, nombre: str, exacto: bool = False) -> dict | None:
-    """Ficha con la foto del famoso, o None si no hay nadie con ese nombre y foto.
+    """Ficha con la foto del famoso, o None si nadie con foto se llama así o si algo que no es persona es más famoso.
 
-    Con `exacto` no completa el nombre: que "Luis Rey" no sea "Luis Reyna".
+    Con `exacto` solo busca personas y no completa el nombre: que "Luis Rey" no sea "Luis Reyna".
     """
-    return await _ficha(cliente, nombre, await _candidatos(cliente, nombre), exacto)
+    ficha = await _ficha(cliente, nombre, await _candidatos(cliente, nombre), exacto)
+    if not ficha and exacto:
+        # A Benito Juárez lo tapan los municipios que se llaman como él; en esta búsqueda solo salen personas.
+        ficha = await _ficha(cliente, nombre, await _candidatos_texto_completo(cliente, nombre), exacto)
+    return ficha
 
 
 async def pistas(cliente: httpx.AsyncClient, texto: str) -> str:
