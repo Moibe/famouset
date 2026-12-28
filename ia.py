@@ -2,7 +2,7 @@
 Le pregunta a Claude de quién se trata cuando nadie se llama como lo que se buscó, o cuando es un
 personaje: «Anahí de RBD», «Shakria», «el vocalista de Maná», «Luke Skywalker».
 
-Solo da un nombre: la persona y su foto siguen saliendo de Wikimedia. Para acertar con los apodos
+Solo da el nombre, y con un personaje también el de él: la foto sigue saliendo de Wikimedia. Para acertar con los apodos
 recibe también lo que la Wikipedia encuentra con ese texto; sin eso «El Príncipe de la Canción» era Juan Gabriel.
 Sin ANTHROPIC_API_KEY en .env está apagada, y famouset funciona sin ella.
 """
@@ -56,6 +56,11 @@ class Respuesta(BaseModel):
         description="Nombre de la persona real (con un personaje, quien lo interpreta o le da la voz), como se titula "
         "su artículo en la Wikipedia en español; null si no se sabe"
     )
+    personaje: str | None = Field(
+        description="Solo si es un personaje: su nombre como se le conoce en México, con artículo si lo lleva "
+        "(«Homero Simpson», «El Guasón»); null si se buscó a una persona real"
+    )
+    voz: bool = Field(description="Si esa persona le da la voz al personaje en lugar de actuarlo")
 
 
 def crear_cliente() -> anthropic.AsyncAnthropic | None:
@@ -66,8 +71,8 @@ def crear_cliente() -> anthropic.AsyncAnthropic | None:
     return anthropic.AsyncAnthropic(api_key=llave, max_retries=1)
 
 
-async def quien_es(cliente: anthropic.AsyncAnthropic | None, texto: str, pistas: str) -> str | None:
-    """Nombre de la persona, o None si la IA no reconoce a nadie."""
+async def quien_es(cliente: anthropic.AsyncAnthropic | None, texto: str, pistas: str) -> Respuesta:
+    """De quién se trata. Viene sin nombre si la IA no reconoce a nadie."""
     if not cliente:
         raise NoDisponible()
     if not cache.contar_consulta_ia(MAXIMO_AL_DIA):
@@ -92,11 +97,14 @@ async def quien_es(cliente: anthropic.AsyncAnthropic | None, texto: str, pistas:
         log.error("La IA falló: %s: %s", type(e).__name__, e)
         raise NoDisponible() from e
     if r.stop_reason == "refusal":
-        nombre = None
+        quien = Respuesta(es_personaje=False, nombre=None, personaje=None, voz=False)
     elif r.stop_reason == "end_turn" and r.parsed_output:
-        nombre = sin_aclaracion(r.parsed_output.nombre or "") or None
+        quien = r.parsed_output
+        quien.nombre = sin_aclaracion(quien.nombre or "") or None
+        quien.personaje = sin_aclaracion(quien.personaje or "") or None
     else:
         log.error("La IA no terminó de contestar: %s", r.stop_reason)
         raise NoDisponible()
-    log.info("IA: %r -> %r (%s + %s tokens)", texto, nombre, r.usage.input_tokens, r.usage.output_tokens)
-    return nombre
+    gasto = r.usage.input_tokens, r.usage.output_tokens
+    log.info("IA: %r -> %r, personaje %r (%s + %s tokens)", texto, quien.nombre, quien.personaje, *gasto)
+    return quien

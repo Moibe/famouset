@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import cache
 import ia
@@ -44,6 +44,13 @@ app.add_middleware(
 )
 
 
+class Personaje(BaseModel):
+    nombre: str
+    voz: bool = Field(description="True si le da la voz; False si lo interpreta")
+    articulo_url: str | None
+    otros: list[str] = Field(description="Los demás que lo interpretan o le dan la voz. Se piden con `actor`.")
+
+
 class Foto(BaseModel):
     nombre: str
     descripcion: str | None
@@ -52,9 +59,14 @@ class Foto(BaseModel):
     licencia: str | None
     licencia_url: str | None
     fuente_url: str
+    personaje: Personaje | None = Field(None, description="Solo si se buscó a un personaje")
 
 
 Nombre = Annotated[str, Query(min_length=1, max_length=100, description="Nombre del famoso", examples=["Salma Hayek"])]
+Actor = Annotated[
+    str | None,
+    Query(max_length=100, description="Con un personaje, cuál de los `otros` que lo interpretan. Sin esto, el más famoso."),
+]
 
 
 @app.exception_handler(wikimedia.FuenteNoDisponible)
@@ -80,7 +92,12 @@ async def _quien_y_su_foto(nombre: str) -> tuple[dict | None, bool]:
     except ia.NoDisponible:
         return await wikimedia.buscar_parecido(cliente, nombre), True
     # Si la IA no reconoce a nadie, queda quien de verdad se llame así aunque no sea lo más famoso.
-    ficha = await wikimedia.buscar(cliente, quien or nombre, exacto=True)
+    ficha = await wikimedia.buscar(cliente, quien.nombre or nombre, exacto=True)
+    if ficha and quien.nombre and quien.personaje:
+        try:
+            ficha |= await wikimedia.reparto(cliente, quien.personaje, quien.voz, ficha)
+        except wikimedia.FuenteNoDisponible:
+            return ficha, True  # la foto ya está; mañana se vuelve a buscar con su personaje
     return ficha, ficha is None
 
 
@@ -100,7 +117,24 @@ async def _revisar(clave: str, nombre: str, ficha: dict) -> None:
             pass  # ya quedó en la bitácora; se intenta mañana
 
 
-async def _buscar(nombre: str, despues: BackgroundTasks) -> dict:
+def _elegir(ficha: dict, actor: str) -> dict | None:
+    """Con un personaje se guardan juntos todos los que lo interpretan: da al que se pida, o al más famoso."""
+    todos = [ficha, *ficha.get("otros", [])]
+    elegido = next((x for x in todos if normalizar(x["nombre"]) == actor), None) if actor else ficha
+    if not elegido or not ficha.get("personaje"):
+        return elegido
+    return {
+        **elegido,
+        "personaje": {
+            "nombre": ficha["personaje"],
+            "voz": elegido["voz"],
+            "articulo_url": ficha["articulo_url"],
+            "otros": [x["nombre"] for x in todos if x is not elegido],
+        },
+    }
+
+
+async def _buscar(nombre: str, actor: str | None, despues: BackgroundTasks) -> dict:
     clave = normalizar(nombre)
     if not clave:
         raise HTTPException(422, "Falta el nombre")
@@ -117,7 +151,10 @@ async def _buscar(nombre: str, despues: BackgroundTasks) -> dict:
         despues.add_task(_revisar, clave, nombre, ficha)
     if not ficha:
         raise HTTPException(404, f"No encontré una foto de «{nombre}»")
-    return ficha
+    elegido = _elegir(ficha, normalizar(actor or ""))
+    if not elegido:
+        raise HTTPException(404, f"No encontré a «{actor}» entre quienes interpretan a «{nombre}»")
+    return elegido
 
 
 @app.get("/health")
@@ -126,15 +163,15 @@ def health():
 
 
 @app.get("/foto", response_model=Foto)
-async def foto(nombre: Nombre, despues: BackgroundTasks):
+async def foto(nombre: Nombre, despues: BackgroundTasks, actor: Actor = None):
     """Datos de la foto en JSON. Si hay homónimos, regresa al más famoso."""
-    return await _buscar(nombre, despues)
+    return await _buscar(nombre, actor, despues)
 
 
 @app.get("/foto/imagen", response_class=Response, responses={200: {"content": {"image/*": {}}}})
-async def foto_imagen(nombre: Nombre, despues: BackgroundTasks):
+async def foto_imagen(nombre: Nombre, despues: BackgroundTasks, actor: Actor = None):
     """La pura imagen, lista para usarse en un `<img src>`."""
-    url = (await _buscar(nombre, despues))["foto_url"]
+    url = (await _buscar(nombre, actor, despues))["foto_url"]
     imagen = cache.leer_imagen(url)
     if not imagen:
         async with app.state.turno:

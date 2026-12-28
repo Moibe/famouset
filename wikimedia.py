@@ -5,6 +5,8 @@ Busca la foto de un famoso en Wikidata y Wikimedia Commons.
 2. Se elige al más famoso: el más visitado en la Wikipedia en español. Si gana algo que no es una persona
    (un personaje, una película), aquí no sale nadie y le toca a la IA decir de quién se trata.
 3. Commons: URL de la foto, autor y licencia.
+
+`reparto` da además, con un personaje, a los demás que lo interpretan o le dan la voz.
 """
 
 import asyncio
@@ -12,7 +14,8 @@ import html
 import logging
 import os
 import re
-from urllib.parse import unquote, urlsplit, urlunsplit
+from collections.abc import Iterable
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -25,6 +28,7 @@ COMMONS = "https://commons.wikimedia.org/w/api.php"
 WIKIPEDIA = "https://es.wikipedia.org/w/api.php"
 
 HUMANO = "Q5"
+ACTOR_DE_VOZ = "Q2405480"
 ANCHO = 960  # Commons solo genera miniaturas en anchos fijos; este es uno de ellos.
 IDIOMAS = ["es", "mul", "en"]  # "mul": nombre válido en todos los idiomas (p. ej. Luis Miguel).
 
@@ -33,6 +37,9 @@ IDIOMAS = ["es", "mul", "en"]  # "mul": nombre válido en todos los idiomas (p. 
 # dejaría de ser Luis Miguel por un futbolista casi desconocido que se llama así.
 PESO_NOMBRE = 10
 PESO_APODO = 3
+
+OTROS = 8  # De los demás que interpretan a un personaje, cuántos se dan. A Superman lo han hecho más de 30.
+MAXIMO = 50  # Lo más que la API acepta por consulta.
 
 
 class FuenteNoDisponible(Exception):
@@ -106,15 +113,27 @@ async def _candidatos_texto_completo(cliente: httpx.AsyncClient, nombre: str) ->
     return {x["title"]: "" for x in d["query"]["search"]}
 
 
-def _valores(entidad: dict, propiedad: str) -> list:
-    """Valores de una propiedad, con los marcados como preferidos primero."""
+def _declaraciones(entidad: dict, propiedad: str) -> list[dict]:
+    """Lo que Wikidata dice de una propiedad, con lo marcado como preferido primero."""
     declaraciones = [
         s
         for s in entidad.get("claims", {}).get(propiedad, [])
         if s.get("rank") != "deprecated" and "datavalue" in s["mainsnak"]
     ]
-    declaraciones.sort(key=lambda s: s.get("rank") != "preferred")
-    return [s["mainsnak"]["datavalue"]["value"] for s in declaraciones]
+    return sorted(declaraciones, key=lambda s: s.get("rank") != "preferred")
+
+
+def _valores(entidad: dict, propiedad: str) -> list:
+    return [s["mainsnak"]["datavalue"]["value"] for s in _declaraciones(entidad, propiedad)]
+
+
+def _interpretes(personaje: dict) -> dict[str, bool]:
+    """{id de quien interpreta a ese personaje: si solo le da la voz}"""
+    quienes = {}
+    for s in _declaraciones(personaje, "P175"):
+        papeles = [q.get("datavalue", {}).get("value", {}).get("id") for q in s.get("qualifiers", {}).get("P3831", [])]
+        quienes[s["mainsnak"]["datavalue"]["value"]["id"]] = ACTOR_DE_VOZ in papeles
+    return quienes | {v["id"]: True for v in _valores(personaje, "P725")}
 
 
 def _es_persona(e: dict) -> bool:
@@ -123,6 +142,34 @@ def _es_persona(e: dict) -> bool:
 
 def _en_espanol(textos: dict) -> str | None:
     return next((textos[i]["value"] for i in IDIOMAS if i in textos), None)
+
+
+def _articulo(e: dict) -> str | None:
+    """Título de su artículo en la Wikipedia en español."""
+    return e.get("sitelinks", {}).get("eswiki", {}).get("title")
+
+
+def _persona(e: dict, respaldo: str = "") -> dict:
+    return {
+        "id": e["id"],
+        # Primero el título de su artículo: el nombre en Wikidata lo cambia cualquiera, y Guillermo
+        # Ochoa aparecía ahí como "El Arrebato".
+        "nombre": sin_aclaracion(_articulo(e) or "") or _en_espanol(e.get("labels", {})) or respaldo,
+        "descripcion": _en_espanol(e.get("descriptions", {})),
+        "archivo": _valores(e, "P18")[0],
+    }
+
+
+async def _entidades(cliente: httpx.AsyncClient, ids: Iterable[str]) -> dict[str, dict]:
+    d = await _api(
+        cliente,
+        WIKIDATA,
+        action="wbgetentities",
+        ids="|".join(ids),
+        props="claims|labels|descriptions|sitelinks",
+        languages="|".join(IDIOMAS),
+    )
+    return d["entities"]
 
 
 async def _visitas(cliente: httpx.AsyncClient, titulos: list[str]) -> dict[str, int]:
@@ -143,15 +190,8 @@ async def _mas_famoso(
 ) -> dict | None:
     if not candidatos:
         return None
-    d = await _api(
-        cliente,
-        WIKIDATA,
-        action="wbgetentities",
-        ids="|".join(candidatos),
-        props="claims|labels|descriptions|sitelinks",
-        languages="|".join(IDIOMAS),
-    )
-    entidades = [(d["entities"].get(id_, {}), coincidencia) for id_, coincidencia in candidatos.items()]
+    encontradas = await _entidades(cliente, candidatos)
+    entidades = [(encontradas.get(id_, {}), coincidencia) for id_, coincidencia in candidatos.items()]
     personas = [(e, c) for e, c in entidades if _es_persona(e) and _valores(e, "P18")]
     lo_demas = [(e, c) for e, c in entidades if not _es_persona(e)]
     buscado = normalizar(nombre)
@@ -167,24 +207,17 @@ async def _mas_famoso(
     if not personas:
         return None
     compiten = personas + lo_demas
-    articulo = lambda e: e.get("sitelinks", {}).get("eswiki", {}).get("title")
-    visitas = await _visitas(cliente, [articulo(e) for e, _ in compiten if articulo(e)])
+    visitas = await _visitas(cliente, [_articulo(e) for e, _ in compiten if _articulo(e)])
 
     def fama(candidato: tuple[dict, str]) -> tuple[int, int]:
         e, _ = candidato
         # Sin artículo en español deciden los idiomas en los que sí tiene.
-        return visitas.get(articulo(e), 0) * peso(candidato), len(e.get("sitelinks", {})) * peso(candidato)
+        return visitas.get(_articulo(e), 0) * peso(candidato), len(e.get("sitelinks", {})) * peso(candidato)
 
     e, coincidencia = max(compiten, key=fama)
     if not _es_persona(e):
         return None  # "James Bond" es antes el personaje que el ornitólogo
-    return {
-        # Primero el título de su artículo: el nombre en Wikidata lo cambia cualquiera, y Guillermo
-        # Ochoa aparecía ahí como "El Arrebato".
-        "nombre": sin_aclaracion(articulo(e) or "") or _en_espanol(e.get("labels", {})) or coincidencia or nombre,
-        "descripcion": _en_espanol(e.get("descriptions", {})),
-        "archivo": _valores(e, "P18")[0],
-    }
+    return _persona(e, coincidencia or nombre)
 
 
 def _texto_plano(valor: str | None) -> str | None:
@@ -196,29 +229,41 @@ def _texto_plano(valor: str | None) -> str | None:
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", visible)).split()) or None
 
 
-async def _foto(cliente: httpx.AsyncClient, archivo: str) -> dict | None:
+async def _fotos(cliente: httpx.AsyncClient, archivos: list[str]) -> dict[str, dict]:
+    """{archivo: datos de la foto}, sin los que ya no están en Commons."""
+    if not archivos:
+        return {}
     d = await _api(
         cliente,
         COMMONS,
         action="query",
-        titles=f"File:{archivo}",
+        titles="|".join(f"File:{a}" for a in archivos),
         prop="imageinfo",
         iiprop="url|extmetadata",
         iiurlwidth=ANCHO,
     )
-    info = (d["query"]["pages"][0].get("imageinfo") or [None])[0]
-    if not info:
-        return None
-    meta = info.get("extmetadata", {})
-    dato = lambda clave: _texto_plano(str(meta.get(clave, {}).get("value") or ""))
-    url = urlsplit(info.get("thumburl") or info["url"])
-    return {
-        "foto_url": urlunsplit(url._replace(query="")),  # sin los utm_* que agrega Commons
-        "autor": dato("Artist"),
-        "licencia": dato("LicenseShortName"),
-        "licencia_url": dato("LicenseUrl"),
-        "fuente_url": info["descriptionurl"],
-    }
+    # Contesta en otro orden y con el título a su modo ("Foto_1.jpg" -> "Foto 1.jpg").
+    pedido = {x["to"]: x["from"] for x in d["query"].get("normalized", [])}
+    fotos = {}
+    for p in d["query"]["pages"]:
+        if not p.get("imageinfo"):
+            continue
+        info = p["imageinfo"][0]
+        meta = info.get("extmetadata", {})
+        dato = lambda clave: _texto_plano(str(meta.get(clave, {}).get("value") or ""))
+        url = urlsplit(info.get("thumburl") or info["url"])
+        fotos[pedido.get(p["title"], p["title"]).removeprefix("File:")] = {
+            "foto_url": urlunsplit(url._replace(query="")),  # sin los utm_* que agrega Commons
+            "autor": dato("Artist"),
+            "licencia": dato("LicenseShortName"),
+            "licencia_url": dato("LicenseUrl"),
+            "fuente_url": info["descriptionurl"],
+        }
+    return fotos
+
+
+async def _foto(cliente: httpx.AsyncClient, archivo: str) -> dict | None:
+    return next(iter((await _fotos(cliente, [archivo])).values()), None)
 
 
 async def sigue_publicada(cliente: httpx.AsyncClient, ficha: dict) -> bool:
@@ -246,6 +291,47 @@ async def buscar(cliente: httpx.AsyncClient, nombre: str, exacto: bool = False) 
         # A Benito Juárez lo tapan los municipios que se llaman como él; en esta búsqueda solo salen personas.
         ficha = await _ficha(cliente, nombre, await _candidatos_texto_completo(cliente, nombre), exacto)
     return ficha
+
+
+async def reparto(cliente: httpx.AsyncClient, personaje: str, voz: bool, actor: dict) -> dict:
+    """Los demás que interpretan a `personaje` o le dan la voz, los más visitados primero.
+
+    `voz` dice si `actor` solo le da la voz: antes que nadie van los que hacen lo mismo que él.
+    Vacío si Wikidata no conoce a nadie con ese nombre, para no decir que alguien interpreta a algo inventado.
+    """
+    palabras = _palabras(re.sub(r"^(el|la|los|las) ", "", personaje, flags=re.IGNORECASE))
+    if not palabras:
+        return {}
+    # Es el que tenga a `actor` en su lista, y no otro que se llame igual. Las películas también traen lista de
+    # voces, pero de todos sus personajes: solo un personaje "aparece en" una obra (P1441).
+    d = await _api(
+        cliente,
+        WIKIDATA,
+        action="query",
+        list="search",
+        srsearch=f"{palabras} haswbstatement:P1441 haswbstatement:P175={actor['id']}|P725={actor['id']}",
+        srlimit=1,
+    )
+    hallado = [x["title"] for x in d["query"]["search"]]
+    if not hallado and not await _candidatos(cliente, personaje):
+        return {}
+    e = (await _entidades(cliente, hallado))[hallado[0]] if hallado else {}
+    es_voz = _interpretes(e)
+    otros = [id_ for id_ in es_voz if id_ != actor["id"]][:MAXIMO]
+    gente = (await _entidades(cliente, otros)).values() if otros else []
+    # Sin artículo en español casi todos son voces de otros idiomas, que aquí nadie conoce.
+    gente = [x for x in gente if _es_persona(x) and _valores(x, "P18") and _articulo(x)]
+    visitas = await _visitas(cliente, [_articulo(x) for x in gente])
+    gente.sort(key=lambda x: (es_voz[x["id"]] == voz, visitas.get(_articulo(x), 0)), reverse=True)
+    gente = [_persona(x) for x in gente[:OTROS]]
+    fotos = await _fotos(cliente, [x["archivo"] for x in gente])
+    articulo = _articulo(e)
+    return {
+        "personaje": personaje,
+        "voz": voz,
+        "articulo_url": articulo and "https://es.wikipedia.org/wiki/" + quote(articulo.replace(" ", "_"), safe="/:(),"),
+        "otros": [{**x, **fotos[x["archivo"]], "voz": es_voz[x["id"]]} for x in gente if x["archivo"] in fotos],
+    }
 
 
 async def pistas(cliente: httpx.AsyncClient, texto: str) -> str:
