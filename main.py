@@ -6,6 +6,7 @@ Docs interactivas:  http://127.0.0.1:8009/docs
 """
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from typing import Annotated
 
@@ -86,19 +87,57 @@ async def _quien_y_su_foto(nombre: str) -> tuple[dict | None, bool]:
     cliente = app.state.cliente
     ficha = await wikimedia.buscar(cliente, nombre)
     if ficha:
-        return ficha, False
-    try:
-        quien = await ia.quien_es(app.state.ia, nombre, await wikimedia.pistas(cliente, nombre))
-    except ia.NoDisponible:
-        return await wikimedia.buscar_parecido(cliente, nombre), True
-    # Si la IA no reconoce a nadie, queda quien de verdad se llame así aunque no sea lo más famoso.
-    ficha = await wikimedia.buscar(cliente, quien.nombre or nombre, exacto=True)
-    if ficha and quien.nombre and quien.personaje:
+        # Lo que no es parte de su nombre es un apodo, y puede ser el de su personaje: "Terminator", "La Chilindrina".
+        personaje, voz = nombre if normalizar(nombre) not in normalizar(ficha["nombre"]) else None, None
+    else:
         try:
-            ficha |= await wikimedia.reparto(cliente, quien.personaje, quien.voz, ficha)
+            quien = await ia.quien_es(app.state.ia, nombre, await wikimedia.pistas(cliente, nombre))
+        except ia.NoDisponible:
+            return await wikimedia.buscar_parecido(cliente, nombre), True
+        # Si la IA no reconoce a nadie, queda quien de verdad se llame así aunque no sea lo más famoso.
+        ficha = await wikimedia.buscar(cliente, quien.nombre or nombre, exacto=True)
+        personaje, voz = quien.nombre and quien.personaje, quien.voz
+    if ficha and personaje:
+        try:
+            ficha |= await wikimedia.reparto(cliente, personaje, voz, ficha)
         except wikimedia.FuenteNoDisponible:
             return ficha, True  # la foto ya está; mañana se vuelve a buscar con su personaje
     return ficha, ficha is None
+
+
+def _todos(ficha: dict) -> list[dict]:
+    """Con un personaje se guardan juntos todos los que lo interpretan, primero el más famoso."""
+    return [ficha, *ficha.get("otros", [])]
+
+
+def _elegir(ficha: dict | None, actor: str) -> dict | None:
+    return next((x for x in _todos(ficha) if normalizar(x["nombre"]) == actor), None) if ficha and actor else ficha
+
+
+def _falta_su_epoca(ficha: dict | None, elegido: dict | None) -> bool:
+    """Si es alguien que interpreta a un personaje y no se le ha buscado una foto de cuando lo hizo."""
+    if not elegido or not ficha.get("personaje") or elegido["voz"] or elegido.get("de_su_epoca"):
+        return False
+    return elegido.get("otro_intento", 0) < time.time()
+
+
+async def _foto_de_su_epoca(ficha: dict, elegido: dict) -> None:
+    """Si Commons la tiene, le pone una foto de cuando hizo al personaje: Luke Skywalker es el Mark Hamill de 1978.
+
+    Se busca una sola vez. Si algo falla se queda con la de siempre, y se intenta otra vez mañana.
+    """
+    cliente, personaje, nombre = app.state.cliente, ficha["personaje"], elegido["nombre"]
+    try:
+        desde = await ia.desde_cuando(app.state.ia, nombre, personaje)
+        fotos = await wikimedia.fotos_de_su_epoca(cliente, elegido, personaje, desde) if desde else []
+        fotos = await wikimedia.miniaturas(cliente, fotos)
+        if len(fotos) > 1:
+            mejor = await ia.mejor_foto(app.state.ia, nombre, personaje, desde, fotos)
+            if mejor is not fotos[0]:
+                elegido |= await wikimedia.foto(cliente, mejor["archivo"]) or {}
+        elegido["de_su_epoca"] = True
+    except (wikimedia.FuenteNoDisponible, ia.NoDisponible):
+        elegido["otro_intento"] = time.time() + cache.DIA
 
 
 async def _revisar(clave: str, nombre: str, ficha: dict) -> None:
@@ -111,17 +150,17 @@ async def _revisar(clave: str, nombre: str, ficha: dict) -> None:
     async with app.state.turno:
         try:
             nueva, provisional = await _quien_y_su_foto(nombre)
+            if _falta_su_epoca(nueva, nueva):
+                await _foto_de_su_epoca(nueva, nueva)
+                provisional = "de_su_epoca" not in nueva
             if not provisional or not await wikimedia.sigue_publicada(app.state.cliente, ficha):
                 cache.guardar_ficha(clave, nueva, provisional)
         except wikimedia.FuenteNoDisponible:
             pass  # ya quedó en la bitácora; se intenta mañana
 
 
-def _elegir(ficha: dict, actor: str) -> dict | None:
-    """Con un personaje se guardan juntos todos los que lo interpretan: da al que se pida, o al más famoso."""
-    todos = [ficha, *ficha.get("otros", [])]
-    elegido = next((x for x in todos if normalizar(x["nombre"]) == actor), None) if actor else ficha
-    if not elegido or not ficha.get("personaje"):
+def _con_su_papel(ficha: dict, elegido: dict) -> dict:
+    if not ficha.get("personaje"):
         return elegido
     return {
         **elegido,
@@ -129,32 +168,36 @@ def _elegir(ficha: dict, actor: str) -> dict | None:
             "nombre": ficha["personaje"],
             "voz": elegido["voz"],
             "articulo_url": ficha["articulo_url"],
-            "otros": [x["nombre"] for x in todos if x is not elegido],
+            "otros": [x["nombre"] for x in _todos(ficha) if x is not elegido],
         },
     }
 
 
 async def _buscar(nombre: str, actor: str | None, despues: BackgroundTasks) -> dict:
-    clave = normalizar(nombre)
+    clave, cual = normalizar(nombre), normalizar(actor or "")
     if not clave:
         raise HTTPException(422, "Falta el nombre")
     nombre = " ".join(nombre.split())
     en_cache, ficha = cache.leer_ficha(clave)
-    if not en_cache:
+    if en_cache and cache.toca_revisar(clave):
+        despues.add_task(_revisar, clave, nombre, ficha)
+    if not en_cache or _falta_su_epoca(ficha, _elegir(ficha, cual)):
         async with app.state.turno:
             # Otra petición pudo haberlo buscado mientras esta esperaba su turno.
             en_cache, ficha = cache.leer_ficha(clave)
             if not en_cache:
                 ficha, provisional = await _quien_y_su_foto(nombre)
                 cache.guardar_ficha(clave, ficha, provisional)
-    elif cache.toca_revisar(clave):
-        despues.add_task(_revisar, clave, nombre, ficha)
+            elegido = _elegir(ficha, cual)
+            if _falta_su_epoca(ficha, elegido):
+                await _foto_de_su_epoca(ficha, elegido)
+                cache.actualizar_ficha(clave, ficha)
     if not ficha:
         raise HTTPException(404, f"No encontré una foto de «{nombre}»")
-    elegido = _elegir(ficha, normalizar(actor or ""))
+    elegido = _elegir(ficha, cual)
     if not elegido:
         raise HTTPException(404, f"No encontré a «{actor}» entre quienes interpretan a «{nombre}»")
-    return elegido
+    return _con_su_papel(ficha, elegido)
 
 
 @app.get("/health")

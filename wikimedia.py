@@ -41,6 +41,11 @@ PESO_APODO = 3
 OTROS = 8  # De los demás que interpretan a un personaje, cuántos se dan. A Superman lo han hecho más de 30.
 MAXIMO = 50  # Lo más que la API acepta por consulta.
 
+MINIATURA = 250  # También es de los anchos fijos. Así ve la IA las fotos entre las que escoge.
+CANDIDATAS = 9
+# Lo que se cuela entre las fotos de un actor sin ser una foto de él.
+NO_ES_EL = re.compile(r"cosplay|wax|tussaud|statues?\b|poster|\blogo")
+
 
 class FuenteNoDisponible(Exception):
     """Wikimedia falló o nos limitó. `reintentar_en` son segundos, si los dijo."""
@@ -149,12 +154,16 @@ def _articulo(e: dict) -> str | None:
     return e.get("sitelinks", {}).get("eswiki", {}).get("title")
 
 
+def _nombre(e: dict) -> str | None:
+    # Primero el título de su artículo: el nombre en Wikidata lo cambia cualquiera, y Guillermo
+    # Ochoa aparecía ahí como "El Arrebato".
+    return sin_aclaracion(_articulo(e) or "") or _en_espanol(e.get("labels", {}))
+
+
 def _persona(e: dict, respaldo: str = "") -> dict:
     return {
         "id": e["id"],
-        # Primero el título de su artículo: el nombre en Wikidata lo cambia cualquiera, y Guillermo
-        # Ochoa aparecía ahí como "El Arrebato".
-        "nombre": sin_aclaracion(_articulo(e) or "") or _en_espanol(e.get("labels", {})) or respaldo,
+        "nombre": _nombre(e) or respaldo,
         "descripcion": _en_espanol(e.get("descriptions", {})),
         "archivo": _valores(e, "P18")[0],
     }
@@ -195,10 +204,15 @@ async def _mas_famoso(
     personas = [(e, c) for e, c in entidades if _es_persona(e) and _valores(e, "P18")]
     lo_demas = [(e, c) for e, c in entidades if not _es_persona(e)]
     buscado = normalizar(nombre)
+    nombres = lambda e: [normalizar(x["value"]) for x in e.get("labels", {}).values()]
+    # Si nadie se llama así tal cual, sirve quien tiene más apellidos: "Karla Díaz" es Karla Díaz-Leal Arreguín.
+    # Con palabras completas, que "Luis Rey" no es Luis Reyna; y no con una sola, que "Anahí" no es cualquier Anahí.
+    con_mas_apellidos = re.compile(re.escape(buscado) + r"\b")
+    se_completa = " " in buscado and not any(buscado in nombres(e) for e, _ in personas)
 
     def peso(candidato: tuple[dict, str]) -> int:
         e, coincidencia = candidato
-        if any(normalizar(x["value"]) == buscado for x in e.get("labels", {}).values()):
+        if buscado in nombres(e) or se_completa and _es_persona(e) and any(map(con_mas_apellidos.match, nombres(e))):
             return PESO_NOMBRE
         return PESO_APODO if normalizar(coincidencia) == buscado else 1
 
@@ -220,6 +234,11 @@ async def _mas_famoso(
     return _persona(e, coincidencia or nombre)
 
 
+def _dato(info: dict, clave: str) -> str | None:
+    """Un dato de una foto de Commons. Si no tiene ninguno, en vez de un objeto manda una lista vacía."""
+    return _texto_plano(str((info.get("extmetadata") or {}).get(clave, {}).get("value") or ""))
+
+
 def _texto_plano(valor: str | None) -> str | None:
     """Commons manda el autor como HTML."""
     if not valor:
@@ -227,6 +246,12 @@ def _texto_plano(valor: str | None) -> str | None:
     # "Unknown author" viene repetido dentro de un <span> oculto.
     visible = re.sub(r"<(\w+)[^>]*display:\s*none[^>]*>.*?</\1>", "", valor, flags=re.DOTALL)
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", visible)).split()) or None
+
+
+def _anio(archivo: str, fecha: str | None) -> int | None:
+    """El año de una foto. Si su título dice uno más reciente vale ese: hay fechas que son de otra cosa."""
+    un_anio = r"(?<!\d)(?:19|20)\d\d(?!\d)"
+    return max(map(int, re.findall(un_anio, fecha or "")[:1] + re.findall(un_anio, archivo)), default=None)
 
 
 async def _fotos(cliente: httpx.AsyncClient, archivos: list[str]) -> dict[str, dict]:
@@ -249,26 +274,30 @@ async def _fotos(cliente: httpx.AsyncClient, archivos: list[str]) -> dict[str, d
         if not p.get("imageinfo"):
             continue
         info = p["imageinfo"][0]
-        meta = info.get("extmetadata", {})
-        dato = lambda clave: _texto_plano(str(meta.get(clave, {}).get("value") or ""))
         url = urlsplit(info.get("thumburl") or info["url"])
-        fotos[pedido.get(p["title"], p["title"]).removeprefix("File:")] = {
+        archivo = pedido.get(p["title"], p["title"]).removeprefix("File:")
+        fotos[archivo] = {
             "foto_url": urlunsplit(url._replace(query="")),  # sin los utm_* que agrega Commons
-            "autor": dato("Artist"),
-            "licencia": dato("LicenseShortName"),
-            "licencia_url": dato("LicenseUrl"),
+            "autor": _dato(info, "Artist"),
+            "licencia": _dato(info, "LicenseShortName"),
+            "licencia_url": _dato(info, "LicenseUrl"),
             "fuente_url": info["descriptionurl"],
+            "foto_anio": _anio(archivo, _dato(info, "DateTimeOriginal")),
         }
     return fotos
 
 
-async def _foto(cliente: httpx.AsyncClient, archivo: str) -> dict | None:
+async def foto(cliente: httpx.AsyncClient, archivo: str) -> dict | None:
     return next(iter((await _fotos(cliente, [archivo])).values()), None)
+
+
+def _archivo(ficha: dict) -> str:
+    return unquote(ficha["fuente_url"].partition("File:")[2])
 
 
 async def sigue_publicada(cliente: httpx.AsyncClient, ficha: dict) -> bool:
     """Commons a veces borra fotos, casi siempre por derechos de autor."""
-    return bool(await _foto(cliente, unquote(ficha["fuente_url"].partition("File:")[2])))
+    return bool(await foto(cliente, _archivo(ficha)))
 
 
 async def _ficha(
@@ -277,8 +306,8 @@ async def _ficha(
     persona = await _mas_famoso(cliente, nombre, candidatos, exacto)
     if not persona:
         return None
-    foto = await _foto(cliente, persona.pop("archivo"))
-    return {**persona, **foto} if foto else None
+    suya = await foto(cliente, persona.pop("archivo"))
+    return {**persona, **suya} if suya else None
 
 
 async def buscar(cliente: httpx.AsyncClient, nombre: str, exacto: bool = False) -> dict | None:
@@ -293,30 +322,35 @@ async def buscar(cliente: httpx.AsyncClient, nombre: str, exacto: bool = False) 
     return ficha
 
 
-async def reparto(cliente: httpx.AsyncClient, personaje: str, voz: bool, actor: dict) -> dict:
+async def reparto(cliente: httpx.AsyncClient, personaje: str, voz: bool | None, actor: dict) -> dict:
     """Los demás que interpretan a `personaje` o le dan la voz, los más visitados primero.
 
     `voz` dice si `actor` solo le da la voz: antes que nadie van los que hacen lo mismo que él.
     Vacío si Wikidata no conoce a nadie con ese nombre, para no decir que alguien interpreta a algo inventado.
+    Sin `voz` tampoco se sabe si `personaje` lo es ("Terminator") o es un apodo ("Luismi"): debe estar en su reparto.
     """
     palabras = _palabras(re.sub(r"^(el|la|los|las) ", "", personaje, flags=re.IGNORECASE))
     if not palabras:
         return {}
     # Es el que tenga a `actor` en su lista, y no otro que se llame igual. Las películas también traen lista de
-    # voces, pero de todos sus personajes: solo un personaje "aparece en" una obra (P1441).
+    # voces, pero de todos sus personajes: solo un personaje "aparece en" una obra (P1441). A un apodo se le busca
+    # nada más en los nombres: "Sly" también sale en las descripciones de los personajes de Stallone.
+    cuales = palabras if voz is not None else f'inlabel:"{palabras}"'
     d = await _api(
         cliente,
         WIKIDATA,
         action="query",
         list="search",
-        srsearch=f"{palabras} haswbstatement:P1441 haswbstatement:P175={actor['id']}|P725={actor['id']}",
+        srsearch=f"{cuales} haswbstatement:P1441 haswbstatement:P175={actor['id']}|P725={actor['id']}",
         srlimit=1,
     )
     hallado = [x["title"] for x in d["query"]["search"]]
-    if not hallado and not await _candidatos(cliente, personaje):
+    if not hallado and (voz is None or not await _candidatos(cliente, personaje)):
         return {}
     e = (await _entidades(cliente, hallado))[hallado[0]] if hallado else {}
     es_voz = _interpretes(e)
+    if voz is None:
+        personaje, voz = _nombre(e) or personaje, es_voz.get(actor["id"], False)
     otros = [id_ for id_ in es_voz if id_ != actor["id"]][:MAXIMO]
     gente = (await _entidades(cliente, otros)).values() if otros else []
     # Sin artículo en español casi todos son voces de otros idiomas, que aquí nadie conoce.
@@ -332,6 +366,85 @@ async def reparto(cliente: httpx.AsyncClient, personaje: str, voz: bool, actor: 
         "articulo_url": articulo and "https://es.wikipedia.org/wiki/" + quote(articulo.replace(" ", "_"), safe="/:(),"),
         "otros": [{**x, **fotos[x["archivo"]], "voz": es_voz[x["id"]]} for x in gente if x["archivo"] in fotos],
     }
+
+
+async def fotos_de_su_epoca(cliente: httpx.AsyncClient, actor: dict, personaje: str, anio: int) -> list[dict]:
+    """Las fotos de `actor` en Commons más cercanas a `anio`, para escoger en cuál se parece más al personaje.
+
+    La primera es la que ya tiene, y luego las que mencionan al personaje. Vacío si no hay otras.
+    """
+    e = (await _entidades(cliente, [actor["id"]]))[actor["id"]]
+    categoria = next(iter(_valores(e, "P373")), None)
+    if not categoria:
+        return []
+    nombres = re.findall(r"\w{3,}", normalizar(actor["nombre"]))
+    apellidos = nombres[-1:] + [n for n in nombres[1:] if len(n) > 3]
+    papel = re.findall(r"\w{4,}", normalizar(personaje))
+    menciona = lambda rotulos: any(x in r for x in papel for r in rotulos)
+    archivo = _archivo(actor).replace("_", " ")
+    la_de_siempre = {
+        "archivo": archivo,
+        "anio": actor.get("foto_anio"),
+        "miniatura": actor["foto_url"].replace(f"/{ANCHO}px-", f"/{MINIATURA}px-"),
+        "lo_menciona": menciona([normalizar(archivo)]),
+    }
+    fotos = {}
+    for anios in (range(anio - 3, anio + 9), range(anio + 9, anio + 29)):
+        d = await _api(
+            cliente,
+            COMMONS,
+            action="query",
+            generator="search",
+            gsrnamespace=6,
+            gsrsearch=f'deepcat:"{categoria}" filetype:bitmap ({" OR ".join(map(str, anios))})',
+            gsrlimit=MAXIMO,
+            prop="imageinfo|categories",
+            iiprop="url|size|mime|extmetadata",
+            iiextmetadatafilter="DateTimeOriginal",
+            iiurlwidth=MINIATURA,
+            clshow="!hidden",
+            cllimit="max",
+        )
+        for p in d.get("query", {}).get("pages", []):
+            info = p["imageinfo"][0]
+            archivo = p["title"].removeprefix("File:")
+            if archivo == la_de_siempre["archivo"] or info["width"] < MINIATURA or info["mime"] == "image/tiff":
+                continue
+            # Sus categorías dicen mejor que el título quién sale, de qué año es y si va caracterizado:
+            # "Harrison Ford in 2007", "Harrison Ford as Indiana Jones".
+            rotulos = [normalizar(x) for x in (archivo, *(c["title"] for c in p.get("categories", [])))]
+            suyos = [r for r in rotulos if any(a in r for a in apellidos)]
+            if not suyos or any(map(NO_ES_EL.search, rotulos)):
+                continue
+            fechado = next(filter(None, (re.search(r" in (\d{4})\b", r) for r in suyos)), None)
+            tomada = int(fechado[1]) if fechado else _anio(archivo, _dato(info, "DateTimeOriginal"))
+            if tomada in anios:
+                fotos[archivo] = {
+                    "archivo": archivo,
+                    "anio": tomada,
+                    "miniatura": info["thumburl"],
+                    "lo_menciona": menciona(rotulos),
+                }
+        if len(fotos) >= 3:
+            break
+    sin_recortar = {a.replace(" (cropped)", "") for a in fotos if " (cropped)" in a}  # basta con su recorte
+    otras = [f for a, f in fotos.items() if a not in sin_recortar]
+    otras.sort(key=lambda f: (not f["lo_menciona"], abs(f["anio"] - anio)))
+    return [la_de_siempre, *otras[:CANDIDATAS]] if otras else []
+
+
+async def miniaturas(cliente: httpx.AsyncClient, fotos: list[dict]) -> list[dict]:
+    """Las mismas fotos con su `contenido` y `tipo`, sin las que no se puedan bajar. La primera no puede faltar."""
+    bajadas = []
+    for f in fotos:
+        try:
+            contenido, tipo = await descargar(cliente, f["miniatura"])
+        except FuenteNoDisponible as e:
+            if e.reintentar_en or not bajadas:
+                raise  # nos limitó, o falta la de siempre y no hay con qué comparar
+            continue
+        bajadas.append({**f, "contenido": contenido, "tipo": tipo})
+    return bajadas
 
 
 async def pistas(cliente: httpx.AsyncClient, texto: str) -> str:

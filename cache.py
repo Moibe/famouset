@@ -58,6 +58,12 @@ def guardar_ficha(nombre: str, ficha: dict | None, provisional: bool) -> None:
         con.execute("INSERT OR REPLACE INTO fichas VALUES (?, ?, ?, ?)", (nombre, texto, vence, provisional))
 
 
+def actualizar_ficha(nombre: str, ficha: dict) -> None:
+    """Cambia lo guardado sin mover cuándo se revisa ni si es provisional."""
+    with closing(_conectar()) as con, con:
+        con.execute("UPDATE fichas SET ficha = ? WHERE nombre = ?", (json.dumps(ficha, ensure_ascii=False), nombre))
+
+
 def toca_revisar(nombre: str) -> bool:
     """True si lo encontrado ya cumplió 30 días. De una vez deja la siguiente revisión para mañana, por si esta falla."""
     ahora = time.time()
